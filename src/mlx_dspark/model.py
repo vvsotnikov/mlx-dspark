@@ -37,6 +37,64 @@ def _act(name: str):
     return nn.silu if name == "silu" else nn.gelu_approx
 
 
+_MARKOV_QARGMAX = (
+    mx.fast.metal_kernel(
+        name="dspark_markov_qargmax4",
+        input_names=["base", "x", "w", "sc", "bi"],
+        output_names=["partial_max", "partial_id"],
+        source=r"""
+            uint tid = thread_position_in_threadgroup.x;
+            uint block = threadgroup_position_in_grid.x;
+            uint row = block * 256 + tid;
+
+            float score = -INFINITY;
+            if (row < N) {
+                score = static_cast<float>(base[row]);
+                const device uint* wr = w + (size_t)row * (K / 8);
+                const device T* sr = sc + (size_t)row * (K / 64);
+                const device T* br = bi + (size_t)row * (K / 64);
+                for (uint g = 0; g < K / 64; ++g) {
+                    float scale = static_cast<float>(sr[g]);
+                    float bias = static_cast<float>(br[g]);
+                    for (uint p = 0; p < 8; ++p) {
+                        uint packed = wr[g * 8 + p];
+                        for (uint q = 0; q < 8; ++q) {
+                            uint k = g * 64 + p * 8 + q;
+                            float weight = float((packed >> (4 * q)) & 15u) * scale + bias;
+                            score += weight * static_cast<float>(x[k]);
+                        }
+                    }
+                }
+            }
+
+            threadgroup float scores[256];
+            threadgroup uint indices[256];
+            scores[tid] = score;
+            indices[tid] = row;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint stride = 128; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    float other = scores[tid + stride];
+                    uint other_id = indices[tid + stride];
+                    if (other > scores[tid] ||
+                        (other == scores[tid] && other_id < indices[tid])) {
+                        scores[tid] = other;
+                        indices[tid] = other_id;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid == 0) {
+                partial_max[block] = scores[0];
+                partial_id[block] = indices[0];
+            }
+        """,
+    )
+    if mx.metal.is_available()
+    else None
+)
+
+
 class MLP(nn.Module):
     def __init__(self, config: DSparkConfig):
         super().__init__()
@@ -480,6 +538,44 @@ class DSparkDrafter(nn.Module):
             return draft_ids
         return self._draft_to_target[draft_ids]
 
+    def _markov_qargmax(self, base_logits: mx.array, prev: mx.array):
+        """Fused 4-bit Markov projection + add + first-stage argmax.
+
+        The Qwen heads otherwise materialize a 248k-element W2 result and corrected
+        logit vector for every sequential draft position. This kernel streams each
+        quantized W2 row once, adds the already-computed base logit, and writes one
+        max/id pair per 256 vocabulary rows; MLX reduces only that tiny array.
+        """
+        if os.environ.get("MLX_DSPARK_FUSED_MARKOV_ARGMAX") != "1":
+            return None
+        proj = self.markov_head.markov_w2
+        if (
+            _MARKOV_QARGMAX is None
+            or self._draft_to_target is not None
+            or not isinstance(proj, nn.QuantizedLinear)
+            or proj.bits != 4
+            or proj.group_size != 64
+            or proj.mode != "affine"
+            or "bias" in proj
+            or base_logits.dtype != mx.bfloat16
+        ):
+            return None
+        x = self.markov_head.prev_embeddings(prev)[0]
+        N = base_logits.shape[0]
+        K = x.shape[0]
+        if K != 256 or N != proj.weight.shape[0]:
+            return None
+        blocks = (N + 255) // 256
+        partial_max, partial_id = _MARKOV_QARGMAX(
+            inputs=[base_logits, x, proj.weight, proj.scales, proj.biases],
+            template=[("T", x.dtype), ("N", N), ("K", K)],
+            grid=(blocks * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(blocks,), (blocks,)],
+            output_dtypes=[mx.float32, mx.uint32],
+        )
+        return partial_id[mx.argmax(partial_max)].reshape(1)
+
     def widen_to_target(self, q: mx.array) -> mx.array:
         """Widen a draft-space probability vector to the target vocabulary, zeros elsewhere.
 
@@ -501,9 +597,11 @@ class DSparkDrafter(nn.Module):
         tokens = []
         prev = mx.array([first_prev_token])
         for i in range(k):
-            step = base_logits[i] + self.markov_head.step_bias(prev)[0]
-            # Map before the id is emitted OR fed back: markov_w1 indexes target ids.
-            nxt = self.to_target_ids(mx.argmax(step, axis=-1, keepdims=True))
+            nxt = self._markov_qargmax(base_logits[i], prev)
+            if nxt is None:
+                step = base_logits[i] + self.markov_head.step_bias(prev)[0]
+                # Map before the id is emitted OR fed back: markov_w1 indexes target ids.
+                nxt = self.to_target_ids(mx.argmax(step, axis=-1, keepdims=True))
             tokens.append(nxt)
             prev = nxt
         return mx.concatenate(tokens)
