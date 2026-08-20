@@ -9,6 +9,8 @@ checkpoints so weights load 1:1.
 
 from __future__ import annotations
 
+import os
+
 import mlx.core as mx
 import mlx.nn as nn
 
@@ -410,7 +412,10 @@ class DSparkDrafter(nn.Module):
         wide while the shipped cap is 4: running the 2.3B-param backbone at width 4 instead
         of 15 measured ~16 ms/round back (~10% end-to-end) with the draft rows bit-identical.
         """
-        if not self.causal_block:
+        if (
+            not self.causal_block
+            and os.environ.get("MLX_DSPARK_TRUNCATE_BIDIR_WIDTH") != "1"
+        ):
             return self.block_size
         return min(self.block_size, self.logits_start + max(1, cap))
 
