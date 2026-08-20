@@ -160,13 +160,115 @@ __UNPACK__
     }
 """
 
+
+def _n16_source(src: str) -> str:
+    """Double the output-column tile without changing any per-output arithmetic.
+
+    Two 8x8 accumulators share the activation load and split-K/barrier schedule.  Each
+    accumulator keeps the exact same K partition and reduction order as the original N=8
+    kernel, so this is bit-identical to it; only threadgroup/grid scheduling changes.
+    """
+    src = src.replace("int n0 = (int)tgid * 8;", "int n0 = (int)tgid * 16;")
+    src = src.replace("threadgroup bfloat16_t bs[8 * 512];",
+                      "threadgroup bfloat16_t bs[8 * 1024];")
+    src = src.replace("threadgroup float red[8 * 64];",
+                      "threadgroup float red[8 * 128];")
+    src = src.replace(
+        "simdgroup_matrix<float, 8, 8> C = simdgroup_matrix<float, 8, 8>(0);\n"
+        "    threadgroup bfloat16_t* bt = bs + sg * 512;",
+        "simdgroup_matrix<float, 8, 8> C0 = simdgroup_matrix<float, 8, 8>(0);\n"
+        "    simdgroup_matrix<float, 8, 8> C1 = simdgroup_matrix<float, 8, 8>(0);\n"
+        "    threadgroup bfloat16_t* bt = bs + sg * 1024;",
+    )
+    src = src.replace(
+        """        int j  = (int)(lane & 7);
+        int kq = (int)(lane >> 3);
+        int n  = n0 + j;
+        if (n < N) {
+            // dequantize per quantization group (64 values), not per MMA tile (8):
+            // one scale/bias load serves the whole group and barriers drop 8x.
+            int g = ka >> 6;
+            float s  = (float)sc[(size_t)n * (K / 64) + g];
+            float bb = (float)bi[(size_t)n * (K / 64) + g];
+__UNPACK__
+        } else {
+            for (int t = 0; t < 16; ++t) bt[(kq * 16 + t) * 8 + j] = (bfloat16_t)0;
+        }""",
+        """        int j  = (int)(lane & 7);
+        int kq = (int)(lane >> 3);
+        for (int nj = 0; nj < 2; ++nj) {
+            j = (int)(lane & 7) + nj * 8;
+            int n = n0 + j;
+            if (n < N) {
+                int g = ka >> 6;
+                float s  = (float)sc[(size_t)n * (K / 64) + g];
+                float bb = (float)bi[(size_t)n * (K / 64) + g];
+__UNPACK__
+            } else {
+                for (int t = 0; t < 16; ++t)
+                    bt[(kq * 16 + t) * 16 + j] = (bfloat16_t)0;
+            }
+        }""",
+    )
+    src = src.replace(
+        """        simdgroup_matrix<bfloat16_t, 8, 8> A, B;
+        for (int kt = 0; kt < 8; ++kt) {
+            simdgroup_load(A, x + ka + kt * 8, K);   // x rows 0..7 (padded to 8)
+            simdgroup_load(B, bt + kt * 64, 8);
+            simdgroup_multiply_accumulate(C, A, B, C);
+        }""",
+        """        simdgroup_matrix<bfloat16_t, 8, 8> A, B0, B1;
+        for (int kt = 0; kt < 8; ++kt) {
+            simdgroup_load(A, x + ka + kt * 8, K);
+            simdgroup_load(B0, bt + kt * 128, 16);
+            simdgroup_load(B1, bt + kt * 128 + 8, 16);
+            simdgroup_multiply_accumulate(C0, A, B0, C0);
+            simdgroup_multiply_accumulate(C1, A, B1, C1);
+        }""",
+    )
+    src = src.replace(
+        """    simdgroup_store(C, red + sg * 64, 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // sum the 8 split-K partials and write out
+    for (int i = (int)tid; i < 64; i += 256) {
+        int m = i >> 3, j = i & 7;
+        int n = n0 + j;
+        if (m < M && n < N) {
+            float v = 0.0f;
+            for (int q = 0; q < 8; ++q) v += red[q * 64 + i];
+            out[(size_t)m * N + n] = (bfloat16_t)v;
+        }
+    }""",
+        """    simdgroup_store(C0, red + sg * 128, 8);
+    simdgroup_store(C1, red + sg * 128 + 64, 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int i = (int)tid; i < 128; i += 256) {
+        int blk = i >> 6;
+        int r = i & 63;
+        int m = r >> 3, j = (r & 7) + blk * 8;
+        int n = n0 + j;
+        if (m < M && n < N) {
+            float v = 0.0f;
+            for (int q = 0; q < 8; ++q) v += red[q * 128 + i];
+            out[(size_t)m * N + n] = (bfloat16_t)v;
+        }
+    }""",
+    )
+    return src
+
 _TG = 256  # 8 simdgroups
+_N_TILE = 16 if mx.device_info().get("device_name", "").startswith("Apple M1") else 8
+_KERNEL_SRC = _n16_source(_SRC) if _N_TILE == 16 else _SRC
 _KERNELS = {
     bits: mx.fast.metal_kernel(
         name=f"dspark_qmm_mma{bits}",
         input_names=["x", "w", "sc", "bi"],
         output_names=["out"],
-        source=_SRC.replace("__UNPACK__", unpack),
+        source=_KERNEL_SRC.replace(
+            "__UNPACK__", unpack.replace("* 8 + j", "* 16 + j") if _N_TILE == 16 else unpack
+        ),
     )
     for bits, unpack in _UNPACK.items()
 }
@@ -201,7 +303,7 @@ def _mma(x8: mx.array, wq, sc, bi, M: int, N: int, K: int, bits: int) -> mx.arra
         inputs=[x8, wq, sc, bi],
         template=[("KD", K), ("ND", N), ("MD", M)],
         output_shapes=[(M, N)], output_dtypes=[mx.bfloat16],
-        grid=(((N + 7) // 8) * _TG, 1, 1), threadgroup=(_TG, 1, 1),
+        grid=(((N + _N_TILE - 1) // _N_TILE) * _TG, 1, 1), threadgroup=(_TG, 1, 1),
     )
     return out
 

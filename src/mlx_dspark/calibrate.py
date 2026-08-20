@@ -37,13 +37,14 @@ import mlx.core as mx
 
 CACHE_DIR = os.path.expanduser("~/.cache/mlx_dspark")
 CACHE_FILE = "calibration.json"
-SCHEMA = 4   # 2: verify curve includes width 1; adds the measured per-round overhead
+SCHEMA = 6   # 2: verify curve includes width 1; adds the measured per-round overhead
 # 3: causal-block (DFlash-lineage) drafter curves are measured at draft_width(cap) — the
 # truncated backbone the loop now runs — so cached full-width curves must re-measure
 # (they priced Muse's drafter ~2.5x too high at small caps and flat in cap).
 # 4: curves are measured inside the small-M MMA kernel context when it is enabled
 # (small_m_qmm.py flattens 4-bit verify at widths 6-8), and the cache key carries an
 # "|smm" tag so kernel-on and kernel-off curves never masquerade as each other.
+# 6: M1 small-M kernels use a bit-identical N=16 output tile; remeasure cost curves.
 # (The small-M *shape* cache stores shape_key strings, whose format is NOT in this key;
 # a format change there is self-healed at load — see apply_small_m — not schema-gated.)
 CTX_LEN = 512          # curve shape is nearly ctx-independent (SDPA is flat in width)
