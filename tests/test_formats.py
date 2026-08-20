@@ -322,6 +322,23 @@ def test_route_qwen3_5_moe_target_to_mlxlm_despite_vision_tower():
                           "text_config": {"model_type": "qwen3_5_moe_text"}}) == "mlx_lm"
 
 
+def test_route_qwen38_shape_to_native_mlx_vlm_verifier(monkeypatch):
+    cfg = {
+        "model_type": "qwen3_5",
+        "vision_config": {"depth": 27},
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 5120,
+            "vocab_size": 248320,
+            "num_hidden_layers": 64,
+        },
+    }
+    monkeypatch.delenv("MLX_DSPARK_QWEN38_TARGET", raising=False)
+    assert _route_target(cfg) == "mlx_lm"
+    monkeypatch.setenv("MLX_DSPARK_QWEN38_TARGET", "mlx_vlm")
+    assert _route_target(cfg) == "mlx_vlm"
+
+
 def test_plain_qwen3_unaffected_by_qwen35_knobs(tmp_path):
     cfg = DSparkConfig.from_json(_cfg_path(tmp_path, QWEN3_MIN))
     assert not cfg.gated_q_proj and cfg.rope_dims is None and not cfg.offset_rms_norm

@@ -15,6 +15,7 @@ plain(ids, cache)->logits (no capture), and the spec-round pair verify()/rollbac
 
 from __future__ import annotations
 
+import os
 import sys
 from contextlib import contextmanager
 
@@ -34,7 +35,7 @@ class Target:
         # wrapped multimodal-text families (qwen3_5).
         self._inner = (model.language_model
                        if (not self.is_vlm and hasattr(model, "language_model")) else model)
-        self.family = ("gemma4" if self.is_vlm else
+        self.family = (getattr(model, "model_type", "gemma4") if self.is_vlm else
                        getattr(getattr(model, "args", None), "model_type", "qwen3"))
         # muse_glimmer (Meta, mlx-vlm) is a VLM but — unlike gemma4/qwen3_5 — its language
         # model ships NO capture_layer_ids/hidden_sink hook, so the drafter's hidden-state
@@ -45,8 +46,17 @@ class Target:
         # hybrid = some layers hold recurrent state (no trimmable KV). Two recurrences are
         # supported, each with its own capture/rollback: qwen3_5 gated-DeltaNet (layers flagged
         # ``is_linear``, e.g. Bonsai/Qwen3.6) and Nemotron-H Mamba-2 (blocks ``block_type=="M"``).
-        _layers = getattr(model, "layers", [])
-        if not self.is_vlm and any(getattr(ly, "is_linear", False) for ly in _layers):
+        _layers = (
+            getattr(getattr(getattr(model, "language_model", None), "model", None),
+                    "layers", [])
+            if self.is_vlm else getattr(model, "layers", [])
+        )
+        self._native_hybrid = self.is_vlm and any(
+            getattr(ly, "is_linear", False) for ly in _layers
+        )
+        if getattr(self, "_native_hybrid", False):
+            self._recurrence = "native_gated_delta"
+        elif not self.is_vlm and any(getattr(ly, "is_linear", False) for ly in _layers):
             self._recurrence = "gated_delta"
         elif not self.is_vlm and any(getattr(ly, "block_type", None) == "M" for ly in _layers):
             self._recurrence = "mamba2"
@@ -241,8 +251,20 @@ class Target:
         if self._muse:
             return self.model.language_model.lm_head(hidden)
         if self.is_vlm:
-            return self.model.language_model.logits_from_hidden(hidden)
+            return self._head_vlm(hidden)
         return self._head_mlxlm(hidden)
+
+    def _head_vlm(self, hidden: mx.array) -> mx.array:
+        """Project native mlx-vlm text hidden states across model families."""
+        lm = self.model.language_model
+        head = getattr(lm, "logits_from_hidden", None)
+        if not callable(head):
+            head = getattr(lm, "speculative_logits_from_hidden", None)
+        if callable(head):
+            return head(hidden)
+        if getattr(lm.args, "tie_word_embeddings", False):
+            return lm.model.embed_tokens.as_linear(hidden)
+        return lm.lm_head(hidden)
 
     def draft_embed(self, ids: mx.array) -> mx.array:
         """Block embedding for a drafter that reuses the target's embed_tokens
@@ -284,7 +306,7 @@ class Target:
             sink = [] if tap is not None else None
             hn = lm.model(ids, cache=cache, capture_layer_ids=tap, hidden_sink=sink)
             fused = mx.concatenate(sink, axis=-1) if tap is not None else None
-            head = lm.logits_from_hidden
+            head = self._head_vlm
         else:
             body = (self._body_nemotron if self._recurrence == "mamba2"
                     else self._body_hybrid if self.is_hybrid else self._body_mlxlm)
@@ -416,6 +438,22 @@ class Target:
         ``tap=None`` skips the hidden-state capture (drafter-free lookup mode) and
         returns ``fused=None``."""
 
+        if getattr(self, "_native_hybrid", False):
+            lm = self.model.language_model
+            out = lm(
+                ids,
+                cache=cache,
+                capture_layer_ids=[] if tap is None else tap,
+            )
+            self._stash = out.gdn_states
+            self._spec_width = int(ids.shape[1])
+            fused = (
+                mx.concatenate(out.hidden_states, axis=-1)
+                if tap is not None
+                else None
+            )
+            return out.logits, fused
+
         def fwd(x):
             if tap is None:
                 return self.plain(x, cache), None
@@ -436,10 +474,57 @@ class Target:
         self._spec_width = want
         return logits, fused
 
+    def verify_greedy(self, ids: mx.array, cache, tap: list[int] | None):
+        """Verify to greedy token IDs without materializing full-vocabulary logits.
+
+        Qwen3.8's native mlx-vlm target exposes a quantized argmax directly from
+        final hidden. DSpark still receives all requested intermediate tap states;
+        only the throwaway logits tensor is removed. Other targets retain the
+        existing verify+argmax behavior.
+        """
+        fused_head = os.environ.get("MLX_DSPARK_FUSED_GREEDY_HEAD", "auto").lower()
+        if fused_head in {"0", "false", "off", "no"}:
+            logits, fused = self.verify(ids, cache, tap)
+            return mx.argmax(logits, axis=-1), fused
+        if not getattr(self, "_native_hybrid", False):
+            logits, fused = self.verify(ids, cache, tap)
+            return mx.argmax(logits, axis=-1), fused
+
+        lm = self.model.language_model
+        out = lm(
+            ids,
+            cache=cache,
+            capture_layer_ids=[] if tap is None else tap,
+            return_hidden=True,
+            skip_logits=True,
+        )
+        self._stash = out.gdn_states
+        self._spec_width = int(ids.shape[1])
+        final_hidden = out.hidden_states[-1]
+        fused = (
+            mx.concatenate(out.hidden_states[:-1], axis=-1)
+            if tap is not None
+            else None
+        )
+        target_tokens = lm.speculative_argmax_from_hidden(final_hidden)
+        if target_tokens is None:
+            target_tokens = mx.argmax(self._head_vlm(final_hidden), axis=-1)
+        return target_tokens, fused
+
     def rollback(self, cache, n_rejected: int, accepted: list[int]) -> None:
         """Undo the rejected tail of the last verify. ``accepted`` = the accepted draft
         tokens (unused — kept for call-site symmetry; the hybrid rebuild slices the
         recorded arrays lazily, so the on-GPU greedy path never adds a device sync)."""
+        if getattr(self, "_native_hybrid", False):
+            if n_rejected > 0:
+                self.model.language_model.rollback_speculative_cache(
+                    cache,
+                    self._stash,
+                    len(accepted),
+                    self._spec_width,
+                )
+            self._stash = None
+            return
         if not self.is_hybrid:
             if n_rejected > 0:
                 for c in cache:

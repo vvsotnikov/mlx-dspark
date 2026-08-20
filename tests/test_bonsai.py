@@ -494,6 +494,66 @@ def test_route_qwen3_5_multimodal_to_mlx_lm():
     assert _route_target(cfg) == "mlx_lm"
 
 
+def test_native_vlm_hybrid_verify_and_greedy_head_use_native_rollback():
+    class Layer:
+        is_linear = True
+
+    class TextModel:
+        layers = [Layer()]
+        _qwen38_m1_target_verify = True
+
+    class LanguageModel:
+        model = TextModel()
+
+        def __init__(self):
+            self.verify_mode = None
+            self.rollback_args = None
+
+        def __call__(self, inputs, **kwargs):
+            self.verify_mode = kwargs.get("target_verify_mode")
+            output = type("Output", (), {})()
+            output.logits = mx.zeros((1, 2, 11))
+            output.hidden_states = [mx.ones((1, 2, 5)), mx.ones((1, 2, 7))]
+            if kwargs.get("return_hidden"):
+                output.hidden_states.append(mx.ones((1, 2, 9)))
+            output.gdn_states = ["captured-state"]
+            return output
+
+        def rollback_speculative_cache(self, *args):
+            self.rollback_args = args
+
+        def speculative_argmax_from_hidden(self, hidden):
+            return mx.zeros(hidden.shape[:2], dtype=mx.int32)
+
+    class NativeModel:
+        model_type = "qwen3_5"
+        language_model = LanguageModel()
+
+    NativeModel.__module__ = "mlx_vlm.models.qwen3_5"
+    target = Target(NativeModel(), tokenizer=None)
+    assert target.is_vlm and target.is_hybrid and target._native_hybrid
+
+    logits, fused = target.verify(mx.zeros((1, 2), dtype=mx.int32), [object()], [1, 4])
+    assert logits.shape == (1, 2, 11)
+    assert fused.shape == (1, 2, 12)
+    assert target.model.language_model.verify_mode is None
+
+    cache = [object()]
+    target.rollback(cache, n_rejected=1, accepted=[])
+    assert target.model.language_model.rollback_args == (
+        cache,
+        ["captured-state"],
+        0,
+        2,
+    )
+
+    target_tokens, fused = target.verify_greedy(
+        mx.zeros((1, 2), dtype=mx.int32), [object()], [1, 4]
+    )
+    assert target_tokens.shape == (1, 2)
+    assert fused.shape == (1, 2, 12)
+
+
 def test_route_gemma4_unified_stays_mlx_vlm():
     cfg = {"model_type": "gemma4_unified", "vision_config": {}}
     assert _route_target(cfg) == "mlx_vlm"

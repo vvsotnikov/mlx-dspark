@@ -565,6 +565,24 @@ def _route_target(cfg: dict) -> str:
     multimodal checkpoint (its sanitize drops the vision tower) route to mlx-lm despite the
     vision_config — text generation is what this project serves, and only the mlx-lm path
     has the replicated-loop hidden-state tap the drafters need (qwen3_5 = Qwen3.6/Bonsai)."""
+    text_cfg = cfg.get("text_config") or cfg
+    # Qwen3.8-27B has a native mlx-vlm verifier with width-specific quantized
+    # kernels and recurrent-state rollback. Route this exact shape through it;
+    # the generic qwen3_5 families below stay on mlx-lm until their native VLM
+    # path has the same measured coverage.
+    qwen38_native = (
+        cfg.get("model_type") == "qwen3_5"
+        and text_cfg.get("hidden_size") == 5120
+        and text_cfg.get("vocab_size") == 248320
+        and text_cfg.get("num_hidden_layers") == 64
+    )
+    qwen38_backend = os.environ.get("MLX_DSPARK_QWEN38_TARGET", "mlx_lm").lower()
+    if qwen38_native and qwen38_backend == "mlx_vlm":
+        from importlib.util import find_spec
+
+        if find_spec("mlx_vlm.models.qwen3_5") is not None:
+            return "mlx_vlm"
+
     _TEXT_CAPABLE_MM = {"qwen3_5", "qwen3_5_moe"}
     if cfg.get("model_type") in _TEXT_CAPABLE_MM:
         from importlib.util import find_spec

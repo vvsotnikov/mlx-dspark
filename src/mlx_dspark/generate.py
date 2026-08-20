@@ -34,6 +34,40 @@ SMALL_M_IDS = None  # QuantizedLinear instances (by id) routed through the small
 # calibrate.apply_small_m()'s measured per-shape gate.
 
 
+class _PhaseTimer:
+    """Opt-in synchronized timing; a no-op in normal generation."""
+
+    def __init__(self, callback, implementation: str):
+        self.callback = callback
+        self.implementation = implementation
+        self.round = -1
+        self.started = None
+
+    def start_round(self) -> None:
+        if self.callback is None:
+            return
+        mx.synchronize()
+        self.round += 1
+        self.started = time.perf_counter()
+
+    def mark(self, phase: str, *values, **metadata) -> None:
+        if self.callback is None:
+            return
+        if values:
+            mx.eval(*values)
+        else:
+            mx.synchronize()
+        now = time.perf_counter()
+        self.callback({
+            "implementation": self.implementation,
+            "round": self.round,
+            "phase": phase,
+            "seconds": now - self.started,
+            **metadata,
+        })
+        self.started = now
+
+
 def _with_small_m(fn):
     """Run a generation loop inside :func:`small_m_matmul` (a no-op when SMALL_M_IDS is
     unset). A decorator rather than an inline ``with`` so the loop bodies stay
@@ -833,6 +867,7 @@ def speculative_generate(
     stop: list[str] | None = None,
     on_text=None,
     on_round=None,
+    on_phase=None,
     on_prefill=None,
     prefill_marks=None,
     verbose: bool = False,
@@ -860,6 +895,10 @@ def speculative_generate(
     round from this machine's measured cost curves + a live acceptance estimate, within
     ``max_draft_tokens``'s ceiling. The cap only affects speed, never output (the target
     verifies every token), so adapting it mid-generation stays lossless.
+
+    ``on_phase`` receives synchronized per-phase timing dictionaries for drafter rounds.
+    It deliberately perturbs scheduling and is for attribution only; measure normal
+    end-to-end throughput with the callback unset.
 
     ``lookup_drafts`` (hybrid drafting, on by default): when the current suffix n-gram
     already occurred earlier in the context (a copy run — quoting, code edits, repeats),
@@ -946,6 +985,7 @@ def speculative_generate(
     target_forwards = 1
     lookup_rounds = 0
     _rt = time.perf_counter()      # round-period clock for the controller's observed timings
+    phase_timer = _PhaseTimer(on_phase, "dspark")
 
     st.update(out_ids)
     while len(out_ids) < max_new_tokens and pending not in eos_ids and not st.stopped:
@@ -1055,10 +1095,12 @@ def speculative_generate(
             # sequential markov head run over just the first `cap` positions instead of
             # all `k` — the rest used to be computed and thrown away every round (the
             # dominant slice of drafter time at small caps).
+            phase_timer.start_round()
             w = drafter.draft_width(cap)
             block_ids = [pending] + [mask_id] * (w - 1)
             noise = drafter.embed(mx.array([block_ids]))            # [1, k, H]
             block_hidden = drafter.backbone(noise, n_cached, ctx_caches)
+            phase_timer.mark("drafter_backbone", block_hidden, cap=cap)
             head_hidden = drafter.head_slice(block_hidden, cap)     # only the verified positions
             base_logits = drafter.compute_logits(head_hidden)[0]    # [cap, V]
 
@@ -1095,11 +1137,29 @@ def speculative_generate(
                     draft = draft[:keep]
                 if not draft:
                     draft = [int(draft_arr[0].item())]  # always propose >=1 (q_probs[0] aligns)
+                phase_timer.mark(
+                    "proposal_selection", draft_arr, cap=cap, drafted=len(draft)
+                )
 
                 # ---- 2. verify with the target ----
                 verify_ids = mx.array([[pending] + draft])     # [1, 1+len(draft)]
-                v_logits, v_fused = target_model.verify(verify_ids, cache, tap)
-                mx.eval(v_logits, v_fused)
+                ids_only_verify = (
+                    temperature == 0.0
+                    and not pen.active
+                    and lp_list is None
+                    and callable(getattr(target_model, "verify_greedy", None))
+                )
+                if ids_only_verify:
+                    tt_arr, v_fused = target_model.verify_greedy(verify_ids, cache, tap)
+                    v_logits = None
+                    mx.eval(tt_arr, v_fused)
+                else:
+                    v_logits, v_fused = target_model.verify(verify_ids, cache, tap)
+                    mx.eval(v_logits, v_fused)
+                phase_timer.mark(
+                    "target_verify", tt_arr if ids_only_verify else v_logits, v_fused,
+                    cap=cap, drafted=len(draft)
+                )
 
                 # ---- 3. accept ----
                 if temperature > 0.0:
@@ -1107,11 +1167,20 @@ def speculative_generate(
                         pen.apply(v_logits[0], draft), draft, q_probs, temperature, top_p, top_k)
                     committed = draft[:n] + [repl]             # accepted prefix + residual/bonus
                 else:
-                    tt = [int(x) for x in mx.argmax(pen.apply(v_logits[0], draft), axis=-1).tolist()]
+                    if ids_only_verify:
+                        tt = [int(x) for x in tt_arr[0].tolist()]
+                    else:
+                        tt = [int(x) for x in mx.argmax(
+                            pen.apply(v_logits[0], draft), axis=-1
+                        ).tolist()]
                     n = 0
                     while n < len(draft) and draft[n] == tt[n]:
                         n += 1
                     committed = draft[:n] + [tt[n]]            # accepted prefix + bonus
+                phase_timer.mark(
+                    "acceptance_walk", cap=cap, drafted=len(draft), accepted=n,
+                    committed=len(committed),
+                )
             else:
                 # Fused greedy path (the default). The drafted tokens never round-trip to
                 # the CPU before verify: verify_ids is assembled on-GPU and the accepted-
@@ -1119,10 +1188,22 @@ def speculative_generate(
                 # matches), so the whole round — draft heads + verify forward + accept —
                 # reaches the device as one batched graph with a single sync.
                 draft_arr = drafter.sample_block(base_logits, first_prev_token=pending)
+                phase_timer.mark(
+                    "proposal_selection", draft_arr, cap=cap, drafted=cap
+                )
                 verify_ids = mx.concatenate(
                     [mx.array([pending], dtype=draft_arr.dtype), draft_arr]).reshape(1, -1)
-                v_logits, v_fused = target_model.verify(verify_ids, cache, tap)
-                tt_arr = mx.argmax(v_logits[0], axis=-1)
+                greedy_verify = getattr(target_model, "verify_greedy", None)
+                if callable(greedy_verify):
+                    tt_arr, v_fused = greedy_verify(verify_ids, cache, tap)
+                    v_logits = None
+                else:
+                    v_logits, v_fused = target_model.verify(verify_ids, cache, tap)
+                    tt_arr = mx.argmax(v_logits[0], axis=-1)[None, :]
+                phase_timer.mark(
+                    "target_verify", tt_arr, v_fused, cap=cap, drafted=cap
+                )
+                tt_arr = tt_arr[0]
                 match = (draft_arr == tt_arr[: draft_arr.shape[0]]).astype(mx.int32)
                 n_arr = mx.cumprod(match).sum()
                 mx.eval(n_arr, tt_arr, draft_arr)
@@ -1130,6 +1211,10 @@ def speculative_generate(
                 draft = draft_arr.tolist()
                 tt = tt_arr.tolist()
                 committed = draft[:n] + [tt[n]]                # accepted prefix + bonus
+                phase_timer.mark(
+                    "acceptance_walk", cap=cap, drafted=len(draft), accepted=n,
+                    committed=len(committed),
+                )
         target_forwards += 1
         accept_lengths.append(len(committed))
         if lk_draft:
@@ -1161,6 +1246,12 @@ def speculative_generate(
         # schedule (don't block): the ctx projections run while Python commits tokens and
         # streams text; the next round's single sync waits on them anyway.
         mx.async_eval([c.k for c in ctx_caches])
+        if not lk_draft and draft:
+            phase_timer.mark(
+                "rollback_context", [c.k for c in ctx_caches],
+                cap=cap, drafted=len(draft), accepted=n,
+                committed=len(committed),
+            )
 
         appended = []
         for tok in committed:
