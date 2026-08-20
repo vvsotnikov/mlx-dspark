@@ -37,6 +37,17 @@ def _act(name: str):
     return nn.silu if name == "silu" else nn.gelu_approx
 
 
+_DEVICE_NAME = mx.device_info().get("device_name", "")
+
+
+def _enabled(name: str, automatic: bool = False) -> bool:
+    """Environment override with a model/hardware-specific automatic default."""
+    value = os.environ.get(name, "auto").strip().lower()
+    if value == "auto":
+        return automatic
+    return value in {"1", "true", "yes", "on"}
+
+
 _MARKOV_QARGMAX = (
     mx.fast.metal_kernel(
         name="dspark_markov_qargmax4",
@@ -184,6 +195,58 @@ class DSparkAttention(nn.Module):
             dims=config.rope_dims or self.head_dim, base=config.rope_theta,
             traditional=False, scaling_config=config.rope_parameters,
         )
+        self._qkv_packed = None
+        self._fused_qkv_auto = (
+            _DEVICE_NAME.startswith("Apple M5")
+            and config.hidden_size == 5120
+            and config.vocab_size == 248320
+            and config.num_hidden_layers == 5
+            and config.n_kv_heads == 8
+            and not self.k_eq_v
+        )
+
+    def _project_qkv(self, x: mx.array):
+        """Project Q/K/V together on the M5 Qwen3.8 heads.
+
+        M5's quantized matmul amortizes the shared input read and dispatch overhead. The
+        same packing is neutral/slower on M1, so the automatic path is deliberately
+        generation- and model-shape-specific. ``MLX_DSPARK_FUSED_QKV=0/1`` overrides it.
+        """
+        if not _enabled("MLX_DSPARK_FUSED_QKV", self._fused_qkv_auto):
+            return self.q_proj(x), None, None
+        projections = (self.q_proj, self.k_proj, self.v_proj)
+        first = projections[0]
+        if not (
+            all(isinstance(p, nn.QuantizedLinear) for p in projections)
+            and all(p.bits == first.bits == 4 for p in projections)
+            and all(p.group_size == first.group_size == 64 for p in projections)
+            and all(p.mode == first.mode == "affine" for p in projections)
+            and all("bias" not in p for p in projections)
+            and all(p.weight.shape[1] == first.weight.shape[1] for p in projections)
+        ):
+            return self.q_proj(x), None, None
+        if self._qkv_packed is None:
+            self._qkv_packed = (
+                mx.concatenate([p.weight for p in projections], axis=0),
+                mx.concatenate([p.scales for p in projections], axis=0),
+                mx.concatenate([p.biases for p in projections], axis=0),
+                tuple(p.weight.shape[0] for p in projections),
+            )
+            mx.eval(self._qkv_packed[:3])
+        weight, scales, biases, sizes = self._qkv_packed
+        qkv = mx.quantized_matmul(
+            x,
+            weight,
+            scales=scales,
+            biases=biases,
+            transpose=True,
+            group_size=first.group_size,
+            bits=first.bits,
+            mode=first.mode,
+        )
+        q_end = sizes[0]
+        k_end = q_end + sizes[1]
+        return qkv[..., :q_end], qkv[..., q_end:k_end], qkv[..., k_end:]
 
     def _kv(self, x: mx.array):
         """Project x -> (roped+normed K, V). k_eq_v shares k_proj for V."""
@@ -208,14 +271,22 @@ class DSparkAttention(nn.Module):
         path (block attends the whole context + all block positions) or a ``[B, 1, k, Lctx+k]``
         boolean mask that hides each row's context padding when ``cache.k/v`` are a batched buffer."""
         B, q_len, _ = hidden.shape
-        q = self.q_proj(hidden).reshape(B, q_len, self.n_heads, -1)
+        q_raw, k_raw, v_raw = self._project_qkv(hidden)
+        q = q_raw.reshape(B, q_len, self.n_heads, -1)
         gate = None
         if self.gated:
             q, gate = mx.split(q, 2, axis=-1)          # per-head [q ‖ gate]
             gate = gate.reshape(B, q_len, -1)          # gate is NOT q-normed (qwen3_5 semantics)
         q = self.rope(self.q_norm(q).transpose(0, 2, 1, 3), offset=block_offset)
 
-        k_blk, v_blk = self._kv(hidden)
+        if k_raw is None:
+            k_blk, v_blk = self._kv(hidden)
+        else:
+            kp = k_raw.reshape(B, q_len, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+            k_blk = self.k_norm(kp)
+            v_blk = v_raw.reshape(B, q_len, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+            if self.use_v_norm:
+                v_blk = self.v_norm(v_blk)
         k_blk = self.rope(k_blk, offset=block_offset)
         k = mx.concatenate([cache.k, k_blk], axis=2)
         v = mx.concatenate([cache.v, v_blk], axis=2)
@@ -374,6 +445,17 @@ class DSparkDrafter(nn.Module):
         self.mask_token_id = config.mask_token_id
         self.logits_start = config.logits_start
         self.causal_block = getattr(config, "causal_block", False)
+        qwen38 = (
+            config.hidden_size == 5120
+            and config.vocab_size == 248320
+            and config.num_hidden_layers == 5
+            and config.markov_rank == 256
+        )
+        self._truncate_bidir_auto = qwen38 and self.block_size == 15
+        self._markov_qargmax_auto = qwen38 and (
+            _DEVICE_NAME.startswith("Apple M5")
+            or (_DEVICE_NAME.startswith("Apple M1") and self.block_size == 15)
+        )
         self.embed_scale = (float(config.hidden_size) ** 0.5) if config.family == "gemma4" else 1.0
         self.softcap = config.final_logit_softcapping
 
@@ -470,9 +552,8 @@ class DSparkDrafter(nn.Module):
         wide while the shipped cap is 4: running the 2.3B-param backbone at width 4 instead
         of 15 measured ~16 ms/round back (~10% end-to-end) with the draft rows bit-identical.
         """
-        if (
-            not self.causal_block
-            and os.environ.get("MLX_DSPARK_TRUNCATE_BIDIR_WIDTH") != "1"
+        if not self.causal_block and not _enabled(
+            "MLX_DSPARK_TRUNCATE_BIDIR_WIDTH", self._truncate_bidir_auto
         ):
             return self.block_size
         return min(self.block_size, self.logits_start + max(1, cap))
@@ -546,7 +627,9 @@ class DSparkDrafter(nn.Module):
         quantized W2 row once, adds the already-computed base logit, and writes one
         max/id pair per 256 vocabulary rows; MLX reduces only that tiny array.
         """
-        if os.environ.get("MLX_DSPARK_FUSED_MARKOV_ARGMAX") != "1":
+        if not _enabled(
+            "MLX_DSPARK_FUSED_MARKOV_ARGMAX", self._markov_qargmax_auto
+        ):
             return None
         proj = self.markov_head.markov_w2
         if (
