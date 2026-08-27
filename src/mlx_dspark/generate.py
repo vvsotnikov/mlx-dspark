@@ -513,11 +513,17 @@ def greedy_generate(
         # step t's token, so detokenize/emit overlaps GPU compute instead of serializing with
         # it. The one forward scheduled past the final token is wasted work; the cache being a
         # token ahead is harmless (prefix reuse trims to the recorded token count).
+        # Exact greedy decoding additionally uses a target-native fused LM-head argmax where
+        # available.  Sampling still needs the full logits distribution.
+        use_fused_greedy = temperature == 0.0 and top_p == 1.0 and top_k == 0
         y = _sample_arr(logits[0, -1], temperature, top_p, top_k)
         mx.async_eval(y)
         while True:
-            logits = target_model.plain(y.reshape(1, 1), cache)
-            y_next = _sample_arr(logits[0, -1], temperature, top_p, top_k)
+            if use_fused_greedy:
+                y_next = target_model.greedy_step(y.reshape(1, 1), cache)
+            else:
+                logits = target_model.plain(y.reshape(1, 1), cache)
+                y_next = _sample_arr(logits[0, -1], temperature, top_p, top_k)
             mx.async_eval(y_next)
             nxt = int(y.item())
             out_ids.append(nxt)

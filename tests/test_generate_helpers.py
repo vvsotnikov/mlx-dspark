@@ -258,3 +258,50 @@ def test_prefill_plain_splits_chunks_at_marks_and_reports_positions():
     # on_mark fires with the caches holding exactly the first `pos` tokens (offset is
     # suffix-relative here: 3 and 9 of the 12)
     assert seen == [(8, 3), (14, 9)]
+
+
+def test_native_vlm_greedy_step_uses_fused_head_argmax():
+    import mlx.core as mx
+
+    from mlx_dspark.target import Target
+
+    class LM:
+        def __init__(self):
+            self.calls = 0
+
+        def fused_greedy_decode(self, inputs, cache=None):
+            self.calls += 1
+            assert inputs.shape == (1, 1)
+            assert cache == ["cache"]
+            return mx.array([[7]])
+
+        def __call__(self, *args, **kwargs):
+            raise AssertionError("the full-logits fallback must not run")
+
+    target = Target.__new__(Target)
+    target.is_vlm = True
+    target.model = type("Model", (), {"language_model": LM()})()
+
+    token = target.greedy_step(mx.array([[3]]), ["cache"])
+    assert int(token.item()) == 7
+    assert target.model.language_model.calls == 1
+
+
+def test_native_vlm_greedy_step_falls_back_when_fusion_declines():
+    import mlx.core as mx
+
+    from mlx_dspark.target import Target
+
+    class LM:
+        def fused_greedy_decode(self, inputs, cache=None):
+            return None
+
+        def __call__(self, inputs, cache=None):
+            return type("Output", (), {"logits": mx.array([[[1.0, 5.0, 2.0]]])})()
+
+    target = Target.__new__(Target)
+    target.is_vlm = True
+    target.model = type("Model", (), {"language_model": LM()})()
+
+    token = target.greedy_step(mx.array([[3]]), [])
+    assert int(token.item()) == 1

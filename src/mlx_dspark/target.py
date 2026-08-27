@@ -322,6 +322,27 @@ class Target:
             return self.model.language_model(inputs=ids, cache=cache).logits
         return self.model(ids, cache=cache)
 
+    def greedy_step(self, ids: mx.array, cache) -> mx.array:
+        """Advance one committed row and return its greedy successor token.
+
+        Native mlx-vlm targets may fuse their quantized vocabulary projection with
+        argmax.  Qwen3.6/3.8 use this to avoid materializing 248,320 logits and then
+        launching a second reduction kernel.  Keeping the dispatch in the target
+        wrapper makes mlx-dspark's baseline, calibration, and race arms price the
+        same optimized target path as stock mlx-vlm generation.
+
+        Sampling, penalties, and logprobs still call :meth:`plain`, because those
+        modes require the complete target distribution.
+        """
+        if self.is_vlm:
+            fused = getattr(self.model.language_model, "fused_greedy_decode", None)
+            if callable(fused):
+                token = fused(ids, cache=cache)
+                if token is not None:
+                    return token.reshape(-1)[0]
+        logits = self.plain(ids, cache)
+        return mx.argmax(logits[0, -1], axis=-1)
+
     # -- speculative verify + rollback -------------------------------------------------
     #
     # Dense targets: verify == run, rollback == KV trim of the rejected tail (the prior
